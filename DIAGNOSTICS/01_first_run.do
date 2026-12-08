@@ -29,9 +29,9 @@ else {
 if `"$GARF_IF$GARF_IN"' != "" keep $GARF_IF $GARF_IN      // garf's sample
 * the same data garf ran on? (variables created or rows dropped after loading
 * the file are not in it: then save that version and set GARF_DATA to it)
-capture confirm variable $Y $W $ID $T $XTV $XTI
+capture confirm variable $Y $W $ID $T $XTV $XTI $XBY
 if _rc {
-    di as error "$GARF_DATA lacks some of the variables garf used ($Y $W $ID $T $XTV $XTI)."
+    di as error "$GARF_DATA lacks some of the variables garf used ($Y $W $ID $T $XTV $XTI $XBY)."
     di as error "They were probably created after the file was loaded. Recreate them, save that"
     di as error `"panel, set  global GARF_DATA "/path/to/it.dta"  and rerun 00_master.do."'
     exit 111

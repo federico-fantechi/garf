@@ -25,6 +25,8 @@ caliper: 0.0                 # keep only donors with MIN-MAX NORMALISED proximit
 with_replacement: true       # true = donors reusable across treated units (recommended)
 weight_power: 1              # donor weights ~ proximity^weight_power (1 = proportional,
                              # 0 = uniform k:1, >1 = more weight on the closest donors)
+exact_by: null               # exact matching within groups of this column (e.g. sector);
+                             # one forest for all units, donors only from the own group
 
 # ---- hyperparameter tuning (model selection) ------------------------
 tune: false                  # false = fast (uses the fixed forest below)
@@ -36,9 +38,12 @@ cv_folds: 5                  # cross-validation folds when tuning
 # ---- forest defaults (used when tune: false) ------------------------
 n_estimators: 1000
 min_samples_leaf: 5
-max_features: sqrt           # sqrt | log2 | a fraction like 0.5
+max_features: sqrt           # sqrt | log2 | a fraction like 0.5 (standard forest only)
 max_depth: null              # null = unlimited
 random_state: 42
+block_m: 0.6                 # block forest: variables per TREE, each with all its columns
+                             # (integer, fraction of the variables, sqrt | log2 | all);
+                             # 0 = standard forest (columns drawn per split, max_features)
 
 # ---- output ---------------------------------------------------------
 out_dir: output              # results are written into the 'output' folder

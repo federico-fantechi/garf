@@ -13,7 +13,7 @@ set more off
 * --- point Stata at the package -----------------------------------------
 global GARF_HOME "/path/to/GARF-binary"                 // <-- EDIT THIS
 adopath + "$GARF_HOME/integrations/stata"               // must end in /stata
-which garf                                              // should print the .ado path (version 1.2)
+which garf                                              // should print the .ado path (version 1.4)
 which garfte
 
 * --- get some data ------------------------------------------------------
@@ -42,6 +42,19 @@ return list
 *   garf_unit    numeric id for absorb()
 *   garf_block   numeric id for cluster()
 *   post         1 if year >= 2000
+
+* --- exact matching within groups (1.3): donors only from the own region ---
+*   garf, treatment(W) outcome(Y) id(id) time(year) t0(2000) ///
+*         tvarying(x1 x2) tinvariant(region) by(region)
+
+* --- block forest (1.4): each tree sees m WHOLE variables -----------------
+* every variable (outcome, x1, x2, region) is a block of features; with
+* mblocks(2) each tree draws 2 of the 4 variables with all their columns, so
+* every variable has the same chance of entering the forest. Compare designs
+* on balance, ESS and FMQ (never on the effect):
+*   garf, treatment(W) outcome(Y) id(id) time(year) t0(2000) ///
+*         tvarying(x1 x2) tinvariant(region) mblocks(2)
+*   display r(imp_levels) "  " r(imp_dynamics) "  " r(imp_tinv)
 
 * --- estimation stage: garfte (new in 1.2) --------------------------------
 * garfte runs on the matched panel in memory and never changes it. Results:

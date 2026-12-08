@@ -1,13 +1,15 @@
 # GARF: Group-Aware Random Forest matching for panel counterfactuals
 
-
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24303486.svg)](https://doi.org/10.5281/zenodo.24303486)
+
 
 GARF builds the comparison group for a policy evaluation with panel data. It
 encodes each unit's pre-treatment history as levels and trajectory descriptors,
 trains a random forest on treatment, and matches every treated unit to untreated
 donors on the forest's leaf proximity. It returns a matched panel and a set of
-pre-treatment diagnostics.vThe effect is estimated in a separate step: the
+pre-treatment diagnostics; with `by()` the donors can be restricted to the treated
+unit's own group (exact matching on sector, country, ...) while one forest serves
+all units. The effect is estimated in a separate step: the
 companion command `garfte` (new in 1.2) gives a matching difference-in-differences
 or the treated-minus-own-donors gap, by event time and overall, with an
 event-study graph and the effect of each treated unit; or take the matched panel
@@ -17,7 +19,7 @@ This repository contains the Python engines (matching and estimation), the
 Stata commands `garf` and `garfte`, the user guide and the do-files for the
 design-stage diagnostics.
 
-**Status:** version 1.2 (adds the estimation stage `garfte`; version 1.1 was the first public release). Binary, absorbing treatment with a single onset date.
+**Status:** version 1.4 (adds the block forest, `mblocks()`: every tree sees whole variables, each with all its lags and shape descriptors, plus importance by variable; 1.3 added exact matching within groups, `by()`; 1.2 the estimation stage `garfte`; 1.1 was the first public release). Binary, absorbing treatment with a single onset date.
 
 ## Requirements
 
@@ -28,7 +30,7 @@ design-stage diagnostics.
 
 ## Install
 
-Download the [latest release](https://github.com/GITHUB_USER/garf/releases/latest)
+Download the [latest release](https://github.com/federico-fantechi/garf/releases/latest)
 (or clone the repository), then run the setup once from the package folder:
 
 ```
@@ -87,8 +89,8 @@ cd demo && ./run_demo.sh
 | `integrations/stata/` | `garf.ado`, `garfte.ado` and their help files, an example do-file, the guide source |
 | `DIAGNOSTICS/` | one do-file per design-stage diagnostic; `00_master.do` runs them all |
 | `demo/` | a small synthetic panel and its generator, to check the installation |
-| `GARF_Stata_Guide_v1.2.pdf` | the user guide |
-| `GARF_Reading_Guide_v1.2.pdf` | reading the output: every number, table and figure of `garf`, the diagnostics and `garfte`, and how to interpret it |
+| `GARF_Stata_Guide_v1.4.pdf` | the user guide |
+| `GARF_Reading_Guide_v1.4.pdf` | reading the output: every number, table and figure of `garf`, the diagnostics and `garfte`, and how to interpret it |
 
 `README.txt` documents the engine and its configuration file in full;
 `CHANGELOG.md` lists the changes by version.

@@ -1,4 +1,4 @@
-*! version 1.2  19nov2026  garf.ado — Stata wrapper for the GARF (binary) forest-proximity matching engine
+*! version 1.4  08dec2026  garf.ado — Stata wrapper for the GARF (binary) forest-proximity matching engine
 *! Federico Fantechi, PhD — University of Palermo — federico.fantechi@unipa.it
 *! Shells out to the packaged Python engine (garf_binary.py); no Python-in-Stata setup needed.
 *! Requires: Python 3.10+ and the GARF-binary package (with its .venv or a Python that has the deps).
@@ -36,6 +36,17 @@
 *! panel as characteristics _dta[garf_*], read by garfte; (ii) imports the matched panel with
 *! asdouble (no float rounding of outcomes, covariates and weights); (iii) ends with a short
 *! "next steps" note on diagnostics and estimation.
+*! version 1.3: new option by(varname): exact matching within groups (e.g. sector). One forest
+*! for all units (one selection model, one tuning, one proximity scale); each treated unit takes
+*! donors only from its own group. Without by() garf computes exactly as in 1.2.
+*! version 1.4: new option mblocks(): the block forest. Every variable is a block of features
+*! (a time-varying variable: its L lags and 7 shape descriptors; a time-invariant covariate: one
+*! column). With mblocks(m) each tree sees m whole variables, drawn at random, with all their
+*! columns, so every variable has the same chance of entering the forest and always enters with
+*! its levels and dynamics together. m: an integer, a fraction of the variables, sqrt, log2 or
+*! all; default 0.6. mblocks(0) gives the standard forest, and every result, exactly as in 1.3. In both forests:
+*! importance by variable and by component (levels / dynamics / time-invariant), returned as
+*! r(imp_levels), r(imp_dynamics), r(imp_tinv), and the file variable_importance.csv.
 *! By DEFAULT the matched panel is loaded into memory (no files saved); pass store or
 *! export() to also write the CSV outputs; noload to skip loading.
 
@@ -48,13 +59,38 @@ program define garf, rclass
           K(integer 50) NOKcap CALiper(real 0) NOReplacement WPower(real 1) ///
           TUNE TUNINGmetric(string) NITer(integer 40) CVfolds(integer 5) ///
           Nestimators(integer 1000) MINLeaf(integer 5) MAXFeatures(string) MAXDepth(string) ///
-          SEed(integer 42) ENGINEdir(string) PYthon(string) ///
+          SEed(integer 42) BY(varname) MBlocks(string) ENGINEdir(string) PYthon(string) ///
           EXPORT(string) STORE OUTdir(string) NOLoad VERBose ]
 
     // -------- defaults for string options -----------------------------------
     if "`tuningmetric'" == "" local tuningmetric "combined"
     if "`maxfeatures'"  == "" local maxfeatures  "sqrt"
     if "`maxdepth'"     == "" local maxdepth     "null"
+
+    // -------- block forest (1.4): mblocks() -> block_m -----------------------
+    // default 0.6 (each tree sees 60% of the variables, rounded up); 0 = OFF, the
+    // standard forest; an integer >= 1 = variables per tree; a fraction in (0,1) of
+    // the variables; sqrt | log2 | all
+    local mblocks = strlower(strtrim("`mblocks'"))
+    if "`mblocks'" == "" local mblocks "0.6"
+    local bwrite "0"
+    if inlist("`mblocks'", "sqrt", "log2", "all") {
+        local bwrite `""`mblocks'""'
+    }
+    else {
+        local mb = real("`mblocks'")
+        if missing(`mb') | `mb' < 0 | (`mb' >= 1 & `mb' != floor(`mb')) {
+            di as error "mblocks() must be 0 (off: standard forest), an integer >= 1 (variables per"
+            di as error "tree), a fraction in (0,1) of the variables, or sqrt, log2 or all"
+            exit 198
+        }
+        if `mb' == 0 local mblocks ""                 // off: standard forest
+        else         local bwrite "`mblocks'"
+    }
+    if "`mblocks'" != "" & "`maxfeatures'" != "sqrt" {
+        di as txt "[garf] note: maxfeatures() is not used by the block forest; add mblocks(0)"
+        di as txt "       for the standard forest, where maxfeatures() applies."
+    }
 
     if `wpower' < 0 {
         di as error "wpower() must be >= 0 (1 = proportional to proximity, 0 = uniform weights)"
@@ -132,7 +168,9 @@ program define garf, rclass
     local datacsv "`datacsv'.csv"
     preserve
         quietly keep if `touse'
-        quietly keep `id' `time' `treatment' `outcome' `tvarying' `tinvariant'
+        local keepv `id' `time' `treatment' `outcome' `tvarying' `tinvariant' `by'
+        local keepv : list uniq keepv
+        quietly keep `keepv'
         // nolabel: write the numeric codes of value-labelled variables, not their labels
         quietly export delimited using "`datacsv'", replace nolabel
     restore
@@ -193,6 +231,8 @@ program define garf, rclass
     file write `fh' "caliper: `caliper'" _n
     file write `fh' "with_replacement: `repl'" _n
     file write `fh' "weight_power: `wpower'" _n
+    if "`by'" != "" file write `fh' `"exact_by: "`by'""' _n
+    else            file write `fh' "exact_by: null" _n
     file write `fh' "tune: `dotun'" _n
     file write `fh' "tuning_metric: `tuningmetric'" _n
     file write `fh' "n_iter_search: `niter'" _n
@@ -202,6 +242,7 @@ program define garf, rclass
     file write `fh' "max_features: `maxfeatures'" _n
     file write `fh' "max_depth: `maxdepth'" _n
     file write `fh' "random_state: `seed'" _n
+    file write `fh' `"block_m: `bwrite'"' _n
     file write `fh' `"out_dir: "`outdir_fwd'""' _n
     file write `fh' "progress: `prog'" _n
     file close `fh'
@@ -221,6 +262,8 @@ program define garf, rclass
     di as txt "[garf] python : `python'"
     di as txt "[garf] tuning : " cond("`dotun'"=="true","ON (slow)","off") ///
         "   k=`kdisp'   caliper=`caliper' (normalised)   wpower=`wpower'   replacement=`repl'"
+    if "`mblocks'" != "" di as txt "[garf] forest : block forest, mblocks(`mblocks') whole variables per tree"
+    else                 di as txt "[garf] forest : standard (mblocks(0)), maxfeatures(`maxfeatures') columns per split"
     di as txt "[garf] running... (this can take a while when tuning is ON)"
     shell "`s_py'" "`s_eng'" --config "`s_cfg'"
 
@@ -243,7 +286,8 @@ program define garf, rclass
     foreach s in n_treated n_controls n_treated_matched n_unique_donors_used ///
                  mean_abs_smd_raw mean_abs_smd_matched max_abs_smd_raw max_abs_smd_matched ///
                  mean_ESS_per_treated oob_score oob_balanced_accuracy oob_auc cv_score ///
-                 fmq_mean fmq_p10 fmq_mean_all fmq_twin_mean fmq_undefined {
+                 fmq_mean fmq_p10 fmq_mean_all fmq_twin_mean fmq_undefined n_groups ///
+                 block_m n_blocks importance_levels importance_dynamics importance_time_invariant {
         local `s' = .
     }
     tempname jh
@@ -254,7 +298,8 @@ program define garf, rclass
             foreach s in n_treated n_controls n_treated_matched n_unique_donors_used ///
                          mean_abs_smd_raw mean_abs_smd_matched max_abs_smd_raw max_abs_smd_matched ///
                          mean_ESS_per_treated oob_score oob_balanced_accuracy oob_auc cv_score ///
-                         fmq_mean fmq_p10 fmq_mean_all fmq_twin_mean fmq_undefined {
+                         fmq_mean fmq_p10 fmq_mean_all fmq_twin_mean fmq_undefined n_groups ///
+                         block_m n_blocks importance_levels importance_dynamics importance_time_invariant {
                 if regexm(`"`line'"', `""`s'": ([0-9eE.+-]+)"') local `s' = real(regexs(1))
             }
             file read `jh' line
@@ -270,6 +315,10 @@ program define garf, rclass
     di as txt "Control units              = " as res %9.0f `n_controls'
     di as txt "Treated matched            = " as res %9.0f `n_treated_matched'
     di as txt "Distinct donors used       = " as res %9.0f `n_unique_donors_used'
+    if "`by'" != "" {
+        di as txt "Exact matching by          = " as res "`by'" as txt "  (" as res `n_groups' ///
+            as txt " groups with treated units; per-group table in the log above)"
+    }
     di as txt "Mean |SMD| (raw -> matched)= " as res %5.3f `mean_abs_smd_raw' ///
         as txt "  ->  " as res %5.3f `mean_abs_smd_matched'
     di as txt "Max  |SMD| (raw -> matched)= " as res %5.3f `max_abs_smd_raw' ///
@@ -285,6 +334,14 @@ program define garf, rclass
         as txt " / " as res %5.3f `oob_auc' as txt "   (OOB accuracy " as res %5.3f `oob_score' as txt ")"
     di as txt "  Near 0.5 = treatment hard to predict (good overlap); near 1 = groups separable."
     di as txt "  With rare treatment read the AUC first: balanced accuracy can stay near 0.5."
+    if "`mblocks'" != "" {
+        di as txt "Block forest               = " as res %3.0f `block_m' as txt " of " as res %3.0f `n_blocks' ///
+            as txt " variables per tree (each with all its columns)"
+    }
+    di as txt "Importance levels/dyn./TI  = " as res %5.3f `importance_levels' as txt " / " ///
+        as res %5.3f `importance_dynamics' as txt " / " as res %5.3f `importance_time_invariant'
+    di as txt "  Share of the forest's importance on the lags (levels), on the shape descriptors"
+    di as txt "  (dynamics) and on time-invariant covariates; by variable: variable_importance.csv"
     if "`dotun'" == "true" ///
         di as txt "CV score (`tuningmetric')       = " as res %5.3f `cv_score'
     di as txt "{hline 62}"
@@ -294,6 +351,10 @@ program define garf, rclass
     return scalar n_controls          = `n_controls'
     return scalar n_treated_matched   = `n_treated_matched'
     return scalar n_donors            = `n_unique_donors_used'
+    if "`by'" != "" {
+        return scalar n_groups        = `n_groups'
+        return local  by              "`by'"
+    }
     return scalar mean_smd_raw        = `mean_abs_smd_raw'
     return scalar mean_smd_matched    = `mean_abs_smd_matched'
     return scalar max_smd_raw         = `max_abs_smd_raw'
@@ -309,6 +370,14 @@ program define garf, rclass
     return scalar oob_auc             = `oob_auc'
     return scalar wpower              = `wpower'
     if "`dotun'" == "true" return scalar cv_score = `cv_score'
+    return scalar imp_levels          = `importance_levels'
+    return scalar imp_dynamics        = `importance_dynamics'
+    return scalar imp_tinv            = `importance_time_invariant'
+    if "`mblocks'" != "" {
+        return scalar block_m         = `block_m'
+        return scalar n_blocks        = `n_blocks'
+        return local  mblocks         "`mblocks'"
+    }
 
     // -------- load the matched panel into memory (default) ------------------
     if `doload' {
@@ -344,7 +413,7 @@ program define garf, rclass
         // settings for garfte (saved with the data if you save it as .dta)
         local c_inct0 = ("`includet0'" != "")
         local c_repl  = ("`noreplacement'" == "")
-        char _dta[garf_version]   "1.2"
+        char _dta[garf_version]   "1.4"
         char _dta[garf_t0]        "`t0'"
         char _dta[garf_npre]      "`npre'"
         char _dta[garf_includet0] "`c_inct0'"
@@ -355,6 +424,8 @@ program define garf, rclass
         char _dta[garf_replace]   "`c_repl'"
         char _dta[garf_k]         "`kdisp'"
         char _dta[garf_wpower]    "`wpower'"
+        if "`mblocks'" == "" char _dta[garf_mblocks] "0"
+        else                 char _dta[garf_mblocks] "`mblocks'"
         if `dopersist' char _dta[garf_outdir] "`outdir_fwd'"
         else           char _dta[garf_outdir] ""
         // the full design, so DIAGNOSTICS/ can rerun it (placebo, sensitivity grid)
@@ -362,6 +433,7 @@ program define garf, rclass
         if "`tvarying'"   != "" local c_call "`c_call' tvarying(`tvarying')"
         if "`tinvariant'" != "" local c_call "`c_call' tinvariant(`tinvariant')"
         if "`includet0'"  != "" local c_call "`c_call' includet0"
+        if "`by'"         != "" local c_call "`c_call' by(`by')"     // exact groups: part of every rerun
         if "`nokcap'" != "" local c_design "nokcap"
         else                local c_design "k(`k')"
         if `caliper' > 0           local c_design "`c_design' caliper(`caliper')"
@@ -370,9 +442,12 @@ program define garf, rclass
         local c_design "`c_design' seed(`seed')"
         local c_forest "nestimators(`nestimators') minleaf(`minleaf') maxfeatures(`maxfeatures')"
         if "`maxdepth'" != "null" local c_forest "`c_forest' maxdepth(`maxdepth')"
+        if "`mblocks'"  != ""     local c_forest "`c_forest' mblocks(`mblocks')"
+        else                      local c_forest "`c_forest' mblocks(0)"   // reruns keep the standard forest
         local c_tune ""
         if "`tune'" != "" local c_tune "tune tuningmetric(`tuningmetric') niter(`niter') cvfolds(`cvfolds')"
         char _dta[garf_tvarying]   "`tvarying'"
+        char _dta[garf_by]         "`by'"
         char _dta[garf_tinvariant] "`tinvariant'"
         char _dta[garf_call]       "`c_call'"
         char _dta[garf_design]     "`c_design'"
@@ -403,7 +478,7 @@ program define garf, rclass
         return local matched_panel "`mp'"
     }
     else {
-        foreach f in matched_panel.csv matches.csv balance.csv blocks.csv features.csv diagnostics.json {
+        foreach f in matched_panel.csv matches.csv balance.csv blocks.csv features.csv variable_importance.csv diagnostics.json {
             capture erase "`outdir_fwd'/`f'"
         }
         capture rmdir "`outdir_fwd'"

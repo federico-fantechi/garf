@@ -1,4 +1,4 @@
-*! version 1.2  19nov2026  garfte.ado — estimation stage for GARF (binary): matching DiD and gap
+*! version 1.4  08dec2026  garfte.ado — estimation stage for GARF (binary): matching DiD and gap
 *! Federico Fantechi, PhD — University of Palermo — federico.fantechi@unipa.it
 *! Runs after garf. Shells out to the packaged Python engine garf_estimate.py (same Python as garf).
 *!
@@ -13,6 +13,7 @@
 *! line with a level()% confidence band, default 95%), and the
 *! files garfte_<method>_{event,units,vcov,summary}.csv in garf_output/estimations/.
 *! The data in memory are never changed.
+*! version 1.4: no change to garfte (version aligned with the package; garf 1.4 adds mblocks()).
 
 program define garfte, eclass
     version 14.0

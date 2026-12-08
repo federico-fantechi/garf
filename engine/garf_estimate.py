@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-garf_estimate.py -- estimation stage for GARF (binary), version 1.2
+garf_estimate.py -- estimation stage for GARF (binary), version 1.4
 ===================================================================
 
 Federico Fantechi, PhD -- University of Palermo -- federico.fantechi@unipa.it
@@ -81,7 +81,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-__version__ = "1.2"
+__version__ = "1.4"
 
 METHODS = ("did", "gap")
 WEIGHT_TOL = 1e-4          # tolerance on "donor weights sum to 1 in each block"

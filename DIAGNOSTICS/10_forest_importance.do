@@ -6,7 +6,9 @@
 *  The out-of-bag statistics and the fifteen most important features are read
 *  from diagnostics.json.
 *  Read them by group: which variables, and whether their LEVELS or their
-*  DYNAMICS, drive selection.
+*  DYNAMICS, drive selection. Since 1.4 the engine does the grouping: the
+*  table by variable (share of columns, of splits and of importance; levels
+*  vs dynamics) is read from variable_importance.csv at the end of this file.
 *  ---------------------------------------------------------------------------
 
 cd "$GARF_WORK"
@@ -47,3 +49,29 @@ while r(eof) == 0 {
     file read `fh' line
 }
 file close `fh'
+
+* --- importance by variable (1.4): variable_importance.csv -------------------
+*  feature_share = the variable's share of the forest's columns;
+*  split_share   = its share of all splits; importance = its share of the
+*  forest's importance, split into levels (lags) and dynamics (descriptors).
+*  A one-column covariate with a split share far below its relevance may be
+*  under-used by the standard forest: compare with the block forest,
+*  garf ..., mblocks(#), on the design-stage diagnostics.
+capture confirm file "$GARF_OUTDIR/variable_importance.csv"
+if !_rc {
+    preserve
+    import delimited "$GARF_OUTDIR/variable_importance.csv", clear varnames(1)
+    format feature_share split_share importance importance_levels importance_dynamics %6.3f
+    capture confirm variable tree_share
+    if !_rc format tree_share %6.3f
+    di as txt _n "Importance by variable (variable_importance.csv):"
+    list, noobs sep(0) abbreviate(20)
+    quietly summarize importance_levels
+    local il = r(sum)
+    quietly summarize importance_dynamics
+    local id = r(sum)
+    di as txt "Levels " as res %5.3f `il' as txt "   dynamics " as res %5.3f `id' ///
+        as txt "   time-invariant " as res %5.3f 1 - `il' - `id'
+    restore
+}
+else di as txt _n "(variable_importance.csv not found: it is written by garf 1.4 or newer)"

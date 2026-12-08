@@ -1,4 +1,4 @@
-*! 00_settings.do  --  GARF diagnostics, version 1.2
+*! 00_settings.do  --  GARF diagnostics, version 1.4
 *  ---------------------------------------------------------------------------
 *  Settings shared by every do-file in this folder. 00_master.do runs it first;
 *  to run a single step, run this file and 01_first_run.do once, then the step.
@@ -62,6 +62,7 @@ if "`gcall'" != "" {
     global L    : char _dta[garf_npre]
     global XTV  : char _dta[garf_tvarying]
     global XTI  : char _dta[garf_tinvariant]
+    global XBY  : char _dta[garf_by]
     global INCT0 : char _dta[garf_includet0]
     global GARF_CALL   : char _dta[garf_call]
     global GARF_DESIGN : char _dta[garf_design]
@@ -114,10 +115,11 @@ else {
     global L    5            // matching window length (periods T0-L ... T0-1)
     global XTV  "x1 x2"      // time-varying covariates
     global XTI  "region"     // time-invariant covariates (may be empty)
+    global XBY  ""           // exact matching within groups of this variable (garf by()), or empty
     global INCT0 0           // 1 if the window ends at T0 (garf option includet0)
     global K    50           // the design checked: a cap of K donors, no caliper
     global GARF_DESIGN "k($K)"
-    global GARF_FOREST ""    // forest options (garf defaults)
+    global GARF_FOREST ""    // forest options (garf defaults; e.g. "mblocks(3)" for the 1.4 block forest)
     global GARF_TUNE   ""
     global GARF_IF     ""
     global GARF_IN     ""
@@ -126,6 +128,7 @@ else {
     if "$XTV" != "" global GARF_CALL "$GARF_CALL tvarying($XTV)"
     if "$XTI" != "" global GARF_CALL "$GARF_CALL tinvariant($XTI)"
     if $INCT0       global GARF_CALL "$GARF_CALL includet0"
+    if "$XBY" != ""  global GARF_CALL "$GARF_CALL by($XBY)"
     global GARF_MATCHED_SAVED 0
 }
 
@@ -153,6 +156,7 @@ if `"$GARF_IF$GARF_IN"' != "" di as txt `"  sample    : $GARF_IF $GARF_IN"'
 di as txt "  outcome $Y   treatment $W   id $ID   time $T"
 di as txt "  T0 = $T0   matching window $WFIRST-$WLAST"
 di as txt "  covariates: $XTV $XTI"
+if "$XBY" != "" di as txt "  exact matching within groups of: $XBY (every rerun keeps it)"
 di as txt "  design    : $GARF_DESIGN $GARF_FOREST"
 if "$GARF_TUNE" != "" di as txt "  (the run was tuned: placebo and grid use the forest options above, not tuning)"
 di as txt "  work folder: $GARF_WORK"
@@ -160,4 +164,4 @@ di as txt "{hline 72}"
 
 * --- sanity check: the right garf is loaded -----------------------------------
 discard                                  // drop any garf already in memory
-which garf                               // first line must read: version 1.2
+which garf                               // first line must read: version 1.4

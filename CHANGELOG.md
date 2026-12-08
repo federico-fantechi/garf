@@ -4,6 +4,75 @@ Newest first. Version 1.1 is the first public release; the "beta" entries below
 are the development builds that preceded it and keep their original numbering
 (the development build "beta 1.1" is not version 1.1).
 
+## 1.4 (2026-12-08), the block forest
+
+NEW: `mblocks()` in `garf` (engine: `block_m`). Group awareness at the level
+of the variables.
+
+  * The encoding makes every time-varying variable (outcome included) a block
+    of L+7 columns and every time-invariant covariate a block of one. The
+    standard forest draws single columns at each split (`maxfeatures()`), so a
+    variable's chance of being considered grows with its number of columns
+    and time-invariant covariates are implicitly down-weighted.
+  * With `mblocks(m)` each tree draws m of the G variables at random (without
+    replacement) and sees all their columns; every split searches all of them
+    (`maxfeatures()` is not used). Every variable has the same chance, m/G, of
+    entering a tree, and enters with its levels and dynamics together.
+  * m: an integer, a fraction in (0,1) of the variables, or sqrt, log2, all.
+    With `tune`, the search draws m in place of `maxfeatures()`.
+  * Implemented as `BlockForestClassifier` in the engine: bootstrap of units,
+    balanced_subsample class weights, out-of-bag statistics, apply() and
+    feature importances follow scikit-learn's RandomForestClassifier, so
+    proximity, donor selection, FMQ, `by()` and every output are unchanged.
+  * Returns r(block_m), r(n_blocks), r(mblocks); characteristic
+    _dta[garf_mblocks]; `mblocks()` is part of the stored forest settings, so
+    the diagnostics (01 rerun, placebo, grid) keep it.
+  * Slower than the standard forest (each split searches every column of the
+    tree's variables): about three times on 10,000 units with mblocks(sqrt).
+
+NEW, in both forests: importance by variable.
+
+  * Feature importances summed by variable and split into levels (lags),
+    dynamics (shape descriptors) and time-invariant covariates; each
+    variable's share of columns and of splits. File variable_importance.csv;
+    diagnostics.json gains importance_levels, importance_dynamics,
+    importance_time_invariant, variable_importance, n_variables, forest_type,
+    block_m, n_blocks; r(imp_levels), r(imp_dynamics), r(imp_tinv); a line in
+    the summary; DIAGNOSTICS/10 lists the table.
+
+The block forest is ON by default, with m = 0.6 of the variables. With
+`mblocks(0)` results are identical to 1.3 (checked on the demo panel:
+matches.csv, balance.csv and blocks.csv equal). `garfte` is unchanged.
+
+## 1.3 (2026-11-25), exact matching within groups
+
+NEW: `by(varname)` in `garf` (engine: `exact_by`). Exact matching on a
+categorical variable (sector, country, size class), then forest matching
+within the group.
+
+  * One forest for all units: the features, the forest and its tuning are
+    fitted once (one selection model, one proximity scale). The proximity
+    kernel is computed exactly as without `by()`, so proximity_minmax and the
+    caliper keep their meaning; cross-group pairs are then excluded.
+  * Within the treated unit's group: FMQ's random-control benchmark and best
+    attainable donor; overlap_mass becomes the share of kernel mass on
+    own-group controls.
+  * A unit's group is its last value in the matching window (warning if it
+    changes there); units with no group are left out. Warnings for treated
+    units in groups with no control, and (without replacement) for groups with
+    fewer than k controls per treated unit.
+  * Output: per-group table in the log and in diagnostics.json (by_groups:
+    group, treated, controls, matched, ess, fmq, fmq_all); a `group` column in
+    blocks.csv and matches.csv; the group variable in the matched panel;
+    r(n_groups), r(by); characteristic _dta[garf_by]; `by()` is part of the
+    stored call, so the diagnostics (01 rerun, placebo, grid) keep it.
+  * Costs, documented in help garf##by and the guide: one selection model for
+    all groups; smaller donor pools (farther donors, lower ESS, unmatched
+    treated in thin groups); no saving in time or memory; FMQ relative to the
+    group; the group must be fixed before treatment.
+  * Without `by()`, results are identical to 1.2 (checked on the demo panel:
+    matches.csv and blocks.csv equal).
+
 ## 1.2 (2026-11-19), the estimation stage
 
 NEW: the estimation stage, a separate step after matching.

@@ -1,4 +1,4 @@
-*! 00_master.do  --  GARF diagnostics, version 1.2
+*! 00_master.do  --  GARF diagnostics, version 1.4
 *  ---------------------------------------------------------------------------
 *  Runs the whole diagnostic protocol of Section 5 of the GARF paper, in order.
 *

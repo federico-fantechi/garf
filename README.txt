@@ -1,6 +1,6 @@
 =======================================================================
 GARF (binary) — forest-proximity matching for panel counterfactuals
-version 1.2
+version 1.4
 Federico Fantechi, PhD — University of Palermo — federico.fantechi@unipa.it
 =======================================================================
 
@@ -100,6 +100,19 @@ treatment column. Key settings:
                        hardest-to-match first
   weight_power         donor weights ~ proximity^weight_power (default 1; 0 = uniform;
                        >1 = more weight on the closest donors)
+  exact_by             (1.3) column for exact matching within groups (e.g. sector):
+                       one forest for all units, donors only from the treated
+                       unit's own group; null = off. Costs: one selection model
+                       for all groups, smaller donor pools (farther donors, lower
+                       ESS, unmatched treated in thin groups), no time/memory
+                       saving, FMQ relative to the group. See 'help garf##by'.
+  block_m              (1.4) block forest: number of VARIABLES each tree sees,
+                       each with all its columns (a time-varying variable = its
+                       L lags + 7 descriptors; a time-invariant covariate = one
+                       column). An integer, a fraction in (0,1) of the variables,
+                       or sqrt | log2 | all. Every split searches all the tree's
+                       columns (max_features is not used). Default 0.6;
+                       0 = standard forest, identical to 1.3. Stata: mblocks().
   out_dir              where results go (default: output)
   progress             true = live progress + timing in the terminal
 
@@ -120,7 +133,8 @@ model selection (slower, sometimes sharper matches). Controlled in config.yaml:
 
   tune: true      SLOW. Randomized cross-validated search over forest
                   hyperparameters, selected on the forest's OWN prediction target
-                  (never on the treatment effect). Also set:
+                  (never on the treatment effect). With block_m set, the search
+                  draws block_m in place of max_features. Also set:
                     tuning_metric: accuracy | f1_treated | combined
                     n_iter_search: how many candidates to try (e.g. 40)
                     cv_folds: cross-validation folds (e.g. 5)
@@ -207,6 +221,13 @@ proximity_minmax).
                       accuracy, balanced accuracy and AUC (and CV score if tuned),
                       top-15 feature importances.
   features.csv        the unit-level design matrix, for inspection.
+  variable_importance.csv  (1.4) one row per variable: kind (outcome /
+                      time_varying / time_invariant), n_features, feature_share,
+                      split_share, importance, importance_levels,
+                      importance_dynamics (and tree_share with block_m). The
+                      component totals are in diagnostics.json
+                      (importance_levels, importance_dynamics,
+                      importance_time_invariant).
 
 FOREST MATCH QUALITY (FMQ; normalisation changed in beta 1.5)
 For treated unit i and control j, c(i,j) = share of trees in which they land in

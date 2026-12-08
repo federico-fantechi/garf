@@ -63,7 +63,7 @@
 {\LARGE\bfseries\color{ink} GARF — Reading the output}\\[0.35em]
 {\large\color{accent} A cheat sheet: every quantity, what it means, how to read it, how to interpret it}\\[0.6em]
 {\normalsize \texttt{garf} (matching) \;·\; \texttt{DIAGNOSTICS} (design checks) \;·\; \texttt{garfte} (estimation)}\\[0.3em]
-{\color{cmt}\small GARF-binary · version 1.2 · companion to the \emph{Installation \& Use Guide}}\\[0.5em]
+{\color{cmt}\small GARF-binary · version 1.4 · companion to the \emph{Installation \& Use Guide}}\\[0.5em]
 {\small Federico Fantechi, PhD · University of Palermo · \texttt{federico.fantechi@unipa.it}}
 \end{center}
 \vspace{0.2em}
@@ -149,6 +149,18 @@ the two fall in the same leaf. \code{proximity\_minmax} rescales it to $[0,1]$ o
 \interp{Summing to 1 makes the counterfactual a weighted \emph{mean}, cancels shocks common to all units,
 and gives every treated unit the same mass in the ATT. Use as \code{[pw=weight]}. Non-negativity: no
 extrapolation outside the donors' range.}
+\end{card}
+
+\begin{card}{by()}{exact matching within groups (1.3)}{option \opt{by()} · per-group table · \code{r(n\_groups)}}
+\what{Donors restricted to the treated unit's own group (sector, country, \dots), with one forest for all
+units. The log prints, per group: treated, controls, matched, mean ESS, FMQ (also in \code{diagnostics.json},
+\code{by\_groups}).}
+\howread{Read the per-group table row by row: thin groups (few controls per treated) show up as low ESS,
+low FMQ or unmatched treated.}
+\interp{FMQ is computed against the group's own random and best controls: compare it across groups, not
+with a design without \opt{by()} (use SMD, ESS and matched counts for that). \bad: groups with treated
+but no matched units --- their effect is not estimated. \act: merge thin groups, or drop \opt{by()} and
+keep the variable in \opt{tinvariant()}.}
 \end{card}
 
 \subsection{Quality of the match}
@@ -288,9 +300,27 @@ low overlap mass: an \emph{isolated} unit --- weak counterfactual.}
 
 \begin{card}{MDI importance}{Mean Decrease in Impurity}{10 · log}
 \what{The fifteen features the forest relies on most to tell treated from controls, plus the out-of-bag fit.}
-\howread{Group them by variable and by type (level vs dynamic).}
+\howread{Group them by variable and by type (level vs dynamic); version 1.4 does it for you, see the next card.}
 \interp{What selection into treatment runs on. Dynamics on top: selection on trajectories --- where GARF has
 its edge over matching on levels. One variable dominating: needs a substantive explanation.}
+\end{card}
+
+\begin{card}{Importance by variable}{levels · dynamics · time-invariant (1.4)}{summary · \code{r(imp\_levels)}, \code{r(imp\_dynamics)}, \code{r(imp\_tinv)} · \code{variable\_importance.csv} · 10}
+\what{The forest's importance summed by variable, and split into the lags (\emph{levels}), the seven shape
+descriptors (\emph{dynamics}) and the time-invariant covariates. Per variable: its share of columns, of
+splits and of importance (and, with \opt{mblocks()}, the share of trees that saw it).}
+\howread{The three components sum to 1. Compare a variable's \code{split\_share} with its \code{feature\_share}.}
+\interp{Levels vs dynamics: is selection on where units are, or on how they move? A one-column covariate with a
+tiny split share may be under-used by the standard forest rather than irrelevant. \act: compare with
+\opt{mblocks()}.}
+\end{card}
+
+\begin{card}{Block forest}{whole variables per tree (1.4)}{option \opt{mblocks()} · summary · \code{r(block\_m)}, \code{r(n\_blocks)}}
+\what{Each tree draws $m$ of the $G$ variables and sees all their columns; every split searches all of them.}
+\howread{Every variable enters about $m/G$ of the trees (\code{tree\_share}); each enters with its levels and dynamics together.}
+\interp{A different learned metric, not a refinement: judge it against the standard forest on the design-stage
+diagnostics (SMD of every variable, placebo, ESS, FMQ), never on the effect. \bad: balance of the variable that
+drives selection gets worse at small $m$. \act: raise $m$, or keep the standard forest.}
 \end{card}
 
 \begin{card}{Sensitivity grid}{19 designs + yours}{11 · \code{sens.dta}}
@@ -426,7 +456,7 @@ Overlap (08) & little mass near 0 & many treated with no close control\\
 
 \vfill
 \begin{center}\small\color{cmt}
-GARF-binary · version 1.2 · Reading the output · Federico Fantechi, University of Palermo\\
+GARF-binary · version 1.4 · Reading the output · Federico Fantechi, University of Palermo\\
 Rules of thumb, not tests: read every number in the context of the design and the data.
 \end{center}
 

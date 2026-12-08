@@ -46,13 +46,51 @@ INSTALL (once)
 
    CHECK THE VERSION: Stata uses a garf.ado in the CURRENT folder before the
    ado-path, so an old copy left in a working folder silently wins.
-       which garf        // first line must read: version 1.2
-       which garfte      // first line must read: version 1.2
+       which garf        // first line must read: version 1.4
+       which garfte      // first line must read: version 1.4
        discard           // after replacing the files, drop the old program
 
 3) Check the help:
        help garf
        help garfte
+
+
+-----------------------------------------------------------------------
+NEW IN 1.4: THE BLOCK FOREST, mblocks()
+-----------------------------------------------------------------------
+    garf, ... mblocks(3)          // or mblocks(sqrt), mblocks(0.5), mblocks(all)
+Every variable is a BLOCK of features: a time-varying variable (the outcome
+included) its L lags and 7 shape descriptors, a time-invariant covariate one
+column. The standard forest draws single COLUMNS at each split, so a variable
+with 12 columns is offered far more often than a one-column covariate. With
+mblocks(m) each TREE draws m whole variables and sees all their columns
+(every split searches all of them; maxfeatures() is not used): every variable
+has the same chance m/G of entering a tree, with its levels and dynamics
+together. Default mblocks(0.6); mblocks(0) = the standard forest, results
+identical to 1.3. With tune, the
+search draws m instead of maxfeatures(). It changes the learned metric:
+compare designs on balance, placebo, ESS and FMQ, never on the effect. It is
+slower (every split searches all the columns of the tree's variables).
+Also new, in both forests: importance by variable and by component, returned
+as r(imp_levels) r(imp_dynamics) r(imp_tinv) and saved, by variable, in
+variable_importance.csv. Full text: help garf##mblocks.
+
+
+-----------------------------------------------------------------------
+NEW IN 1.3: EXACT MATCHING WITHIN GROUPS, by()
+-----------------------------------------------------------------------
+    garf, ... by(sector)
+A treated unit takes donors only from its own group (sector, country, size
+class): exact matching on the group, then forest matching within it. ONE
+forest for all units (one selection model, one tuning, one proximity scale:
+the caliper means the same as without by()). The engine prints a per-group
+table (treated, controls, matched, ESS, FMQ); r(n_groups) counts the groups.
+Costs: one selection model for all groups (also list the group in
+tinvariant() to let the forest use it); smaller donor pools (farther donors,
+lower ESS, treated in groups without close controls left unmatched); no
+saving in time or memory; FMQ is relative to the group (compare designs with
+and without by() on SMD, ESS and matched counts); the group must be fixed
+before treatment. Full text: help garf##by.
 
 
 -----------------------------------------------------------------------

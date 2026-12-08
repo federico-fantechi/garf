@@ -1,8 +1,50 @@
 """
 GARF (binary) — forest-proximity matching for panel counterfactuals.
 ====================================================================
-Version: 1.2 (package version; the matching is identical to 1.1 and to development
-build beta 1.5. 1.2 adds the separate estimation stage garf_estimate.py).
+Version: 1.4 (package version). 1.4 adds group-aware learning at the level of
+the VARIABLES: the block forest, in which every tree sees a random subset of
+whole variables (block_m / Stata option mblocks(); default 0.6 of the
+variables). block_m = 0 gives the standard forest of 1.3, and identical results. 1.3 added exact matching
+within groups (exact_by / Stata by()); 1.2 the estimation stage garf_estimate.py.
+
+1.4 changes:
+  * NEW block_m (Stata: mblocks()): variable-level ("block") feature sampling.
+    The encoding turns every time-varying variable (outcome included) into a
+    BLOCK of L+7 features (its lags and seven shape descriptors); every
+    time-invariant covariate is a block of one feature. In the standard forest
+    each split draws individual COLUMNS (max_features), so a variable's chance
+    of being considered grows with its number of columns: with sqrt sampling a
+    12-feature block is offered at most splits, a one-column covariate at few,
+    and time-invariant covariates are implicitly down-weighted. With block_m
+    set, each tree draws m of the G variables at random (without replacement)
+    and sees ALL the columns of those variables and nothing else; every split
+    inside the tree searches all of them (max_features is not used). Every
+    variable then has the same chance, m/G, of entering a tree, and a variable
+    always enters with all its characteristics (levels and dynamics) together.
+    Bootstrap, balanced_subsample class weights, out-of-bag statistics,
+    proximity and everything downstream are unchanged. block_m takes an
+    integer (variables per tree), a fraction in (0, 1) of G, or sqrt / log2 /
+    all; default 0.6; 0 = the standard forest of 1.3. With tune, the search
+    draws block_m instead of max_features.
+  * NEW variable-level importance (both forests): the forest's feature
+    importances summed by variable, and split into levels (the lags), dynamics
+    (the seven descriptors) and time-invariant covariates; the share of splits
+    on each variable against its share of columns. Written to
+    variable_importance.csv; summaries in diagnostics.json
+    (importance_levels, importance_dynamics, importance_time_invariant,
+    variable_importance) and in the log.
+
+1.3 changes:
+  * NEW exact_by (Stata: by(varname)): exact matching on a categorical variable.
+    The features, the forest and its tuning are fitted ONCE on all units (one
+    selection model) and the proximity kernel is computed exactly as without
+    exact_by (one proximity scale: the caliper and proximity_minmax mean the same
+    as in a run without it); then pairs in different groups are excluded, so each
+    treated unit takes donors only from its own group. FMQ's random-control
+    benchmark and best attainable donor are computed within the group, and
+    overlap_mass becomes the share of the kernel's mass on own-group controls.
+    New outputs: a 'group' column in blocks.csv, matches.csv and the matched
+    panel, and a per-group table in diagnostics.json (by_groups) and in the log.
 
 beta 1.5 changes:
   * CHANGED: Forest Match Quality is now normalised by the best match ATTAINABLE
@@ -143,7 +185,11 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 import yaml
+from joblib import Parallel, delayed
+from sklearn.base import BaseEstimator, ClassifierMixin
 from sklearn.ensemble import RandomForestClassifier
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.utils.class_weight import compute_sample_weight
 from sklearn.metrics import (
     balanced_accuracy_score,
     f1_score,
@@ -152,7 +198,7 @@ from sklearn.metrics import (
 )
 from sklearn.model_selection import RandomizedSearchCV, StratifiedKFold
 
-__version__ = "1.2"
+__version__ = "1.4"
 
 
 # =============================================================================
@@ -223,6 +269,15 @@ class GarfConfig:
     max_depth: object = None                 # null for unlimited
     random_state: int = 42
     n_jobs: int = -1
+    # Block forest (1.4): variables (blocks of features) drawn per TREE.
+    #   0 / null  = OFF: standard forest, columns drawn per split (max_features)
+    #   int >= 1  = number of variables each tree sees (all their columns)
+    #   float in (0, 1) = that fraction of the variables (rounded up, >= 1)
+    #   "sqrt" | "log2" | "all" = ceil(sqrt(G)) | ceil(log2(G)) | G variables
+    # A time-varying variable is one block of L+7 columns, a time-invariant
+    # covariate one block of one column. max_features is ignored when set.
+    # Default 0.6: each tree sees 60% of the variables (rounded up).
+    block_m: object = 0.6
 
     # ---- hyperparameter tuning (model selection) ----------------------------
     tune: bool = False                       # true -> randomized CV search (SLOW)
@@ -251,6 +306,10 @@ class GarfConfig:
     #   0 = uniform weights over the selected donors (classic k:1)
     #  >1 = more weight on the closest donors (-> nearest neighbour as it grows)
     weight_power: float = 1.0
+    # Exact matching within groups: name of a categorical column (e.g. sector,
+    # country). One forest is fitted on all units; each treated unit takes donors
+    # only from its own group. null = no exact matching.
+    exact_by: object = None
 
     # ---- output / misc ------------------------------------------------------
     out_dir: str = "output"
@@ -283,6 +342,16 @@ class GarfConfig:
             "max_features": self.max_features,
             "max_depth": self.max_depth,
         }
+
+    @property
+    def block_mode(self) -> bool:
+        """True if the block forest (variable sampling per tree) is requested."""
+        b = self.block_m
+        if b is None or b is False:
+            return False
+        if isinstance(b, str):
+            return b.strip().lower() not in {"", "null", "none", "0", "off"}
+        return float(b) != 0
 
     @property
     def proximity_threshold(self) -> float:
@@ -323,6 +392,8 @@ class GarfConfig:
             raise ValueError(
                 "tuning_metric must be 'accuracy', 'f1_treated', or 'combined'"
             )
+        if self.block_mode:
+            _check_block_m(self.block_m)
 
 
 # =============================================================================
@@ -356,13 +427,22 @@ def _scorer(cfg: GarfConfig):
     }[cfg.tuning_metric]
 
 
-def _param_grid():
-    return {
+def _param_grid(n_blocks: int | None = None):
+    """Search space of the randomized CV search. With the block forest
+    (n_blocks = G variables) block_m replaces max_features."""
+    grid = {
         "n_estimators": [300, 500, 1000, 2000],
         "min_samples_leaf": [1, 2, 3, 5, 10, 20],
         "max_features": ["sqrt", "log2", 0.3, 0.5, 0.8],
         "max_depth": [None, 4, 6, 8, 12, 20],
     }
+    if n_blocks is not None:
+        del grid["max_features"]
+        G = int(n_blocks)
+        cand = {1, 2, 3, int(np.ceil(np.sqrt(G))), int(np.ceil(G / 3)),
+                int(np.ceil(G / 2)), G}
+        grid["block_m"] = sorted(m for m in cand if 1 <= m <= G)
+    return grid
 
 
 # =============================================================================
@@ -459,6 +539,278 @@ def build_features(df: pd.DataFrame, cfg: GarfConfig):
 
 
 # =============================================================================
+# 3b. VARIABLE BLOCKS AND THE BLOCK FOREST (1.4)
+# =============================================================================
+# The encoding makes every time-varying variable (outcome included) a BLOCK of
+# L+7 columns (v__L<n> ... v__L1 and the seven shape descriptors) and every
+# time-invariant covariate a block of one column. The block forest draws whole
+# variables per tree, so that every variable has the same chance of entering a
+# tree and enters with all its characteristics together.
+
+_TRAJ_SUFFIXES = ("mean", "delta", "growth", "slope", "vol", "curv", "dip")
+
+
+def feature_blocks(columns, cfg: GarfConfig) -> pd.DataFrame:
+    """One row per feature column: the variable it belongs to (its block), its
+    component ('levels' = the lags, 'dynamics' = the shape descriptors,
+    'time_invariant'), and an integer block id. Blocks are numbered in config
+    order: outcome, time-varying covariates, time-invariant covariates."""
+    tv = [cfg.outcome_col] + list(cfg.x_time_varying)
+    ti = list(cfg.x_time_invariant)
+    rows = []
+    for c in columns:
+        if c in ti:
+            rows.append((c, c, "time_invariant"))
+            continue
+        hit = None
+        for v in sorted(tv, key=len, reverse=True):      # longest name first
+            p = f"{v}__"
+            if c.startswith(p):
+                suf = c[len(p):]
+                if suf in _TRAJ_SUFFIXES:
+                    hit = (v, "dynamics")
+                    break
+                if suf.startswith("L") and suf[1:].isdigit():
+                    hit = (v, "levels")
+                    break
+        if hit is None:
+            raise RuntimeError(f"feature {c!r} could not be assigned to a variable")
+        rows.append((c, hit[0], hit[1]))
+    fb = pd.DataFrame(rows, columns=["feature", "variable", "component"])
+    order = {v: i for i, v in enumerate(tv + ti)}
+    fb["block"] = fb["variable"].map(order).rank(method="dense").astype(int) - 1
+    return fb
+
+
+def _check_block_m(b) -> None:
+    """Validate a block_m setting (not null)."""
+    msg = ("block_m must be an integer >= 1 (variables per tree), a fraction in "
+           "(0, 1) of the variables, or sqrt / log2 / all (null = standard forest)")
+    if isinstance(b, bool):
+        raise ValueError(msg)
+    if isinstance(b, str):
+        s = b.strip().lower()
+        if s in {"sqrt", "log2", "all"}:
+            return
+        try:
+            b = float(s)
+        except ValueError:
+            raise ValueError(msg) from None
+    try:
+        b = float(b)
+    except (TypeError, ValueError):
+        raise ValueError(msg) from None
+    if b <= 0 or (b >= 1 and not float(b).is_integer()):
+        raise ValueError(msg)
+
+
+def _resolve_block_m(b, G: int, warn: bool = False) -> int:
+    """Number of variables each tree sees, given the setting and G variables."""
+    if isinstance(b, str):
+        s = b.strip().lower()
+        if s == "sqrt":
+            return max(1, int(np.ceil(np.sqrt(G))))
+        if s == "log2":
+            return max(1, int(np.ceil(np.log2(G)))) if G > 1 else 1
+        if s == "all":
+            return G
+        b = float(s)
+    b = float(b)
+    m = max(1, int(np.ceil(b * G))) if b < 1 else int(b)
+    if m > G:
+        if warn:
+            warnings.warn(f"block_m={m} exceeds the {G} variables available: "
+                          f"every tree sees all {G} variables.")
+        m = G
+    return m
+
+
+class BlockForestClassifier(ClassifierMixin, BaseEstimator):
+    """Random forest with feature sampling by BLOCKS (variables) per tree.
+
+    Each tree: (i) draws block_m of the G blocks without replacement and keeps
+    ALL their columns; (ii) draws a bootstrap sample of the rows (units), with
+    balanced_subsample class weights computed on that sample, exactly as
+    sklearn's RandomForestClassifier does; (iii) grows a CART tree that searches
+    every kept column at every split (no per-split feature sampling).
+    Out-of-bag statistics, apply(), predict_proba() and feature_importances_
+    follow sklearn's conventions, so the rest of GARF uses it unchanged.
+
+    blocks: sequence with one block label per column of X (None = each column
+    its own block, i.e. the random-subspace forest of Ho, 1998).
+    """
+
+    def __init__(self, n_estimators=1000, block_m="sqrt", blocks=None,
+                 min_samples_leaf=5, max_depth=None,
+                 class_weight="balanced_subsample", random_state=None, n_jobs=None):
+        self.n_estimators = n_estimators
+        self.block_m = block_m
+        self.blocks = blocks
+        self.min_samples_leaf = min_samples_leaf
+        self.max_depth = max_depth
+        self.class_weight = class_weight
+        self.random_state = random_state
+        self.n_jobs = n_jobs
+
+    # ---- helpers ------------------------------------------------------------
+    @staticmethod
+    def _as_array(X):
+        return np.ascontiguousarray(np.asarray(X, dtype=np.float32))
+
+    def _cols_by_block(self, d):
+        lab = np.arange(d) if self.blocks is None else np.asarray(self.blocks)
+        if len(lab) != d:
+            raise ValueError(f"blocks has {len(lab)} labels for {d} columns")
+        return [np.flatnonzero(lab == u) for u in np.unique(lab)]
+
+    # ---- fit ----------------------------------------------------------------
+    def fit(self, X, y):
+        import threading
+
+        Xa = self._as_array(X)
+        y = np.asarray(y)
+        n, d = Xa.shape
+        self.classes_, y_enc = np.unique(y, return_inverse=True)
+        self.n_classes_ = len(self.classes_)
+        self.n_features_in_ = d
+        cols_by_block = self._cols_by_block(d)
+        G = len(cols_by_block)
+        m = _resolve_block_m(self.block_m, G, warn=True)
+        self.n_blocks_, self.block_m_ = G, m
+
+        seeds = np.random.RandomState(self.random_state).randint(
+            np.iinfo(np.int32).max, size=int(self.n_estimators))
+        oob_sum = np.zeros((n, self.n_classes_))
+        oob_n = np.zeros(n)
+        lock = threading.Lock()
+        balanced = self.class_weight == "balanced_subsample"
+        md = None if self.max_depth in (None, "null", "None") else int(self.max_depth)
+
+        def build(seed):
+            r = np.random.RandomState(seed)
+            chosen = np.sort(r.choice(G, size=m, replace=False))
+            cols = np.concatenate([cols_by_block[g] for g in chosen])
+            idx = r.randint(0, n, n)                       # bootstrap draws
+            w_draw = (compute_sample_weight("balanced", y_enc[idx]) if balanced
+                      else np.ones(n))
+            sw = np.bincount(idx, weights=w_draw, minlength=n)
+            tree = DecisionTreeClassifier(
+                min_samples_leaf=self.min_samples_leaf, max_depth=md,
+                max_features=None, random_state=seed)
+            tree.fit(Xa[:, cols], y_enc, sample_weight=sw)
+            oob = np.flatnonzero(sw == 0)
+            if len(oob):
+                p = tree.predict_proba(Xa[np.ix_(oob, cols)])
+                with lock:
+                    oob_sum[oob] += p
+                    oob_n[oob] += 1
+            return tree, cols, chosen
+
+        out = Parallel(n_jobs=self.n_jobs, prefer="threads")(
+            delayed(build)(s) for s in seeds)
+        self.estimators_ = [o[0] for o in out]
+        self.estimators_features_ = [o[1] for o in out]
+        self.estimators_blocks_ = [o[2] for o in out]
+
+        scored = oob_n > 0
+        with np.errstate(invalid="ignore", divide="ignore"):
+            self.oob_decision_function_ = oob_sum / oob_n[:, None]
+        self.oob_decision_function_[~scored] = np.nan
+        pred = np.argmax(np.nan_to_num(self.oob_decision_function_[scored]), axis=1)
+        self.oob_score_ = float(np.mean(pred == y_enc[scored])) if scored.any() else float("nan")
+
+        imps = []
+        for t, cols in zip(self.estimators_, self.estimators_features_):
+            if t.tree_.node_count > 1:
+                full = np.zeros(d)
+                full[cols] = t.feature_importances_
+                imps.append(full)
+        fi = np.mean(imps, axis=0) if imps else np.zeros(d)
+        self.feature_importances_ = fi / fi.sum() if fi.sum() > 0 else fi
+        return self
+
+    # ---- prediction ---------------------------------------------------------
+    def apply(self, X):
+        Xa = self._as_array(X)
+        return np.column_stack([t.apply(Xa[:, c]) for t, c in
+                                zip(self.estimators_, self.estimators_features_)])
+
+    def predict_proba(self, X):
+        Xa = self._as_array(X)
+        p = np.zeros((Xa.shape[0], self.n_classes_))
+        for t, c in zip(self.estimators_, self.estimators_features_):
+            p += t.predict_proba(Xa[:, c])
+        return p / len(self.estimators_)
+
+    def predict(self, X):
+        return self.classes_[np.argmax(self.predict_proba(X), axis=1)]
+
+
+def _split_counts(model, d: int) -> np.ndarray:
+    """Number of splits on each column, over all trees of the forest."""
+    cnt = np.zeros(d)
+    if isinstance(model, BlockForestClassifier):
+        pairs = zip(model.estimators_, model.estimators_features_)
+    else:
+        allc = np.arange(d)
+        pairs = ((t, allc) for t in model.estimators_)
+    for t, cols in pairs:
+        f = t.tree_.feature
+        f = f[f >= 0]                                   # internal nodes only
+        np.add.at(cnt, cols[f], 1)
+    return cnt
+
+
+def variable_importance(model, X: pd.DataFrame, cfg: GarfConfig):
+    """Feature importances and split counts summed by variable (block).
+
+    Returns (table, summary): the per-variable table written to
+    variable_importance.csv, and flat summaries for diagnostics.json.
+    """
+    fb = feature_blocks(X.columns, cfg)
+    d = len(fb)
+    fb["importance"] = np.asarray(model.feature_importances_, dtype=float)
+    splits = _split_counts(model, d)
+    fb["splits"] = splits
+    tot_split = splits.sum() or 1.0
+
+    rows = []
+    for v, g in fb.groupby("variable", sort=False):
+        ti = (g["component"] == "time_invariant").all()
+        rows.append({
+            "variable": v,
+            "kind": "time_invariant" if ti else ("outcome" if v == cfg.outcome_col
+                                                 else "time_varying"),
+            "n_features": int(len(g)),
+            "feature_share": len(g) / d,
+            "split_share": float(g["splits"].sum() / tot_split),
+            "importance": float(g["importance"].sum()),
+            "importance_levels": float(g.loc[g["component"] == "levels", "importance"].sum()),
+            "importance_dynamics": float(g.loc[g["component"] == "dynamics", "importance"].sum()),
+        })
+    tab = pd.DataFrame(rows)
+    if isinstance(model, BlockForestClassifier):
+        used = np.zeros(model.n_blocks_)
+        for ch in model.estimators_blocks_:
+            used[ch] += 1
+        bmap = fb.drop_duplicates("variable").set_index("variable")["block"]
+        tab["tree_share"] = tab["variable"].map(bmap).map(
+            lambda b: float(used[b] / len(model.estimators_blocks_)))
+    tab = tab.sort_values("importance", ascending=False).reset_index(drop=True)
+
+    comp = fb.groupby("component")["importance"].sum()
+    summary = {
+        "n_variables": int(fb["variable"].nunique()),
+        "importance_levels": float(comp.get("levels", 0.0)),
+        "importance_dynamics": float(comp.get("dynamics", 0.0)),
+        "importance_time_invariant": float(comp.get("time_invariant", 0.0)),
+        "variable_importance": {r.variable: round(float(r.importance), 4)
+                                for r in tab.itertuples()},
+    }
+    return tab, summary
+
+
+# =============================================================================
 # 4. FOREST (binary; optional CV tuning)
 # =============================================================================
 
@@ -471,16 +823,33 @@ def fit_forest(X: pd.DataFrame, meta: pd.DataFrame, cfg: GarfConfig):
     """
     rng = cfg.random_state
     y = meta["W"].to_numpy()
-    base = RandomForestClassifier(
-        random_state=rng, n_jobs=cfg.n_jobs, oob_score=True,
-        class_weight="balanced_subsample", **cfg.forest_params,
-    )
     info = {"target": "binary", "n_fit": int(len(X)), "tuned": bool(cfg.tune)}
+    if cfg.block_mode:
+        fb = feature_blocks(X.columns, cfg)
+        G = int(fb["block"].nunique())
+        if str(cfg.max_features) != "sqrt":
+            warnings.warn("max_features is not used by the block forest (block_m set): "
+                          "every split searches all the columns of the tree's variables.")
+        base = BlockForestClassifier(
+            n_estimators=cfg.n_estimators, block_m=cfg.block_m,
+            blocks=tuple(int(b) for b in fb["block"]),
+            min_samples_leaf=cfg.min_samples_leaf, max_depth=cfg.max_depth,
+            class_weight="balanced_subsample", random_state=rng, n_jobs=cfg.n_jobs,
+        )
+        grid = _param_grid(n_blocks=G)
+        info["forest_type"] = "block"
+    else:
+        base = RandomForestClassifier(
+            random_state=rng, n_jobs=cfg.n_jobs, oob_score=True,
+            class_weight="balanced_subsample", **cfg.forest_params,
+        )
+        grid = _param_grid()
+        info["forest_type"] = "standard"
 
     if cfg.tune:
         cv = StratifiedKFold(n_splits=cfg.cv_folds, shuffle=True, random_state=rng)
         search = RandomizedSearchCV(
-            base, _param_grid(), n_iter=cfg.n_iter_search, scoring=_scorer(cfg),
+            base, grid, n_iter=cfg.n_iter_search, scoring=_scorer(cfg),
             cv=cv, random_state=rng, n_jobs=cfg.n_jobs, refit=True,
             verbose=1 if cfg.progress else 0,
         )
@@ -492,6 +861,15 @@ def fit_forest(X: pd.DataFrame, meta: pd.DataFrame, cfg: GarfConfig):
     else:
         model = base.fit(X, y)
         info["params"] = cfg.forest_params
+    if isinstance(model, BlockForestClassifier):
+        info["params"] = {
+            "n_estimators": int(model.n_estimators),
+            "min_samples_leaf": model.min_samples_leaf,
+            "max_depth": model.max_depth,
+            "block_m": str(cfg.block_m) if not cfg.tune else model.block_m,
+        }
+        info["n_blocks"] = int(model.n_blocks_)
+        info["block_m"] = int(model.block_m_)
 
     # Honest fit statistics from OUT-OF-BAG predictions. Plain OOB accuracy is
     # dominated by the majority class when treatment is rare, so balanced
@@ -718,7 +1096,7 @@ def select_donors(P: np.ndarray, P_norm: np.ndarray, treated_ids, control_ids,
 
 
 def block_quality(P: np.ndarray, C: np.ndarray, m: pd.DataFrame,
-                  treated_ids, control_ids) -> pd.DataFrame:
+                  treated_ids, control_ids, mask: np.ndarray | None = None) -> pd.DataFrame:
     """Per-treated-unit match quality; also adds m["cooccurrence"] in place.
 
     For treated unit i:
@@ -729,6 +1107,8 @@ def block_quality(P: np.ndarray, C: np.ndarray, m: pd.DataFrame,
       fmq_i              = (S_i - cbar_i) / (Smax_i - cbar_i)   (share of the attainable gain)
       fmq_twin_i         = (S_i - cbar_i) / (1 - cbar_i)        (beta 1.2-1.4 definition)
     Unmatched treated units get NaN for the match-based columns.
+    With exact matching (mask = same-group pairs, 1.3) "ALL controls" means all
+    controls of the treated unit's group, and P is already zero across groups.
     """
     t_pos = {t: k for k, t in enumerate(treated_ids)}
     c_pos = {c: k for k, c in enumerate(control_ids)}
@@ -736,8 +1116,14 @@ def block_quality(P: np.ndarray, C: np.ndarray, m: pd.DataFrame,
     cj = m["donor_id"].map(c_pos).to_numpy()
     m["cooccurrence"] = C[ti, cj]
 
-    cbar = C.mean(axis=1)
-    cmax = C.max(axis=1)
+    if mask is None:
+        cbar = C.mean(axis=1)
+        cmax = C.max(axis=1)
+    else:                                   # within the treated unit's group
+        n_g = mask.sum(axis=1)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            cbar = np.where(n_g > 0, (C * mask).sum(axis=1) / np.maximum(n_g, 1), np.nan)
+        cmax = np.where(n_g > 0, np.where(mask, C, -np.inf).max(axis=1), np.nan)
     g = m.assign(_wc=m["weight"] * m["cooccurrence"]).groupby("treated_id")
     per = pd.DataFrame({
         "n_donors": g.size(),
@@ -834,6 +1220,91 @@ def diagnostics(X, meta, m, cfg, fit_info, prox_range=None) -> tuple[dict, pd.Da
     return out, bal.sort_values("abs_matched", ascending=False)
 
 
+
+# =============================================================================
+# 7b. EXACT MATCHING WITHIN GROUPS (exact_by / Stata by(), 1.3)
+# =============================================================================
+
+
+def _exact_groups(df: pd.DataFrame, X: pd.DataFrame, meta: pd.DataFrame, cfg: GarfConfig):
+    """Group label of every unit: its last non-missing value of cfg.exact_by in the
+    matching window (else in the whole panel). Units with no label are dropped
+    (they cannot be matched exactly). Returns (X, meta, groups as an array)."""
+    col, idc, yc = cfg.exact_by, cfg.id_col, cfg.year_col
+    t0 = cfg.treatment_year
+    last = t0 if cfg.include_treatment_year else t0 - 1
+    first = last - cfg.n_pre_years + 1
+    d = df[[idc, yc, col]].dropna(subset=[col])
+    win = d[d[yc].between(first, last)].sort_values([idc, yc])
+    lab = win.groupby(idc)[col].last()
+    rest = d[~d[idc].isin(lab.index)].sort_values([idc, yc]).groupby(idc)[col].last()
+    lab = pd.concat([lab, rest])
+    nvar = win.groupby(idc)[col].nunique()
+    if (nvar > 1).any():
+        warnings.warn(
+            f"{int((nvar > 1).sum())} unit(s) change {col} within the matching window; "
+            f"the last value in the window is used.")
+    g = lab.reindex(X.index)
+    miss = g.isna()
+    if miss.any():
+        warnings.warn(f"{int(miss.sum())} unit(s) have no {col} and are left out "
+                      f"(exact matching needs a group).")
+        X, meta, g = X.loc[~miss], meta.loc[~miss], g[~miss]
+    return X, meta, g.astype(str).to_numpy()
+
+
+def _exact_feasibility(gt: np.ndarray, gc: np.ndarray, cfg: GarfConfig) -> None:
+    """Warn about groups whose treated units cannot be (fully) matched."""
+    ct = pd.Series(gt).value_counts()
+    cc = pd.Series(gc).value_counts()
+    none = [g for g in ct.index if cc.get(g, 0) == 0]
+    if none:
+        n = int(ct[none].sum())
+        warnings.warn(f"{n} treated unit(s) in {len(none)} group(s) with no control "
+                      f"({', '.join(map(str, none[:5]))}{'...' if len(none) > 5 else ''}): "
+                      f"they cannot be matched.")
+    if not cfg.with_replacement and cfg.capped:
+        k = int(cfg.k_matches)
+        short = [g for g in ct.index if cc.get(g, 0) > 0 and k * ct[g] > cc[g]]
+        if short:
+            warnings.warn(f"Without replacement, k={k}: {len(short)} group(s) have fewer than "
+                          f"k x treated controls; some treated units there will get fewer donors.")
+
+
+def _group_table(blocks: pd.DataFrame, gc: np.ndarray) -> list:
+    """Per-group summary: treated, controls, matched, ESS, FMQ. Keys differ from the
+    run-level ones (n_treated, fmq_mean, ...) on purpose: the Stata wrapper reads
+    diagnostics.json line by line and must not confuse the two."""
+    cc = pd.Series(gc).value_counts()
+    out = []
+    for g, b in blocks.groupby("group", sort=True):
+        mt = b[b["matched"] == 1]
+        f_all = b["fmq"].where(b["matched"] == 1, 0.0)
+        out.append({
+            "group": str(g),
+            "treated": int(len(b)),
+            "controls": int(cc.get(g, 0)),
+            "matched": int(len(mt)),
+            "ess": float(mt["ess"].mean()) if len(mt) else float("nan"),
+            "fmq": float(mt["fmq"].mean()) if len(mt) else float("nan"),
+            "fmq_all": float(f_all.mean()) if len(b) else float("nan"),
+        })
+    return out
+
+
+def _log_groups(tab: list, col: str) -> None:
+    _log(f"  exact matching on {col}: {len(tab)} group(s) with treated units")
+    show = tab if len(tab) <= 25 else sorted(tab, key=lambda r: -r["treated"])[:25]
+    _log(f"    {'group':<18}{'treated':>8}{'controls':>10}{'matched':>9}{'ESS':>7}{'FMQ':>7}")
+    for r in show:
+        ess = "" if r["ess"] != r["ess"] else f"{r['ess']:.1f}"
+        fmq = "" if r["fmq"] != r["fmq"] else f"{r['fmq']:.3f}"
+        _log(f"    {str(r['group'])[:17]:<18}{r['treated']:>8}{r['controls']:>10}"
+             f"{r['matched']:>9}{ess:>7}{fmq:>7}")
+    if len(tab) > 25:
+        _log(f"    ... {len(tab) - 25} more group(s), the 25 largest shown: "
+             f"see diagnostics.json (by_groups)")
+
 # =============================================================================
 # 8. DRIVER
 # =============================================================================
@@ -863,6 +1334,8 @@ def run(cfg: GarfConfig) -> GarfResult:
     df = pd.read_csv(cfg.data_path)
     required = [cfg.id_col, cfg.year_col, cfg.treat_col, cfg.outcome_col,
                 *cfg.x_time_varying, *cfg.x_time_invariant]
+    if cfg.exact_by:
+        required.append(cfg.exact_by)
     missing = [c for c in required if c not in df.columns]
     if missing:
         raise KeyError(
@@ -875,6 +1348,9 @@ def run(cfg: GarfConfig) -> GarfResult:
     t = time.time()
     _log("building pre-treatment features")
     X, meta = build_features(df, cfg)
+    groups = None
+    if cfg.exact_by:
+        X, meta, groups = _exact_groups(df, X, meta, cfg)
     treated_mask = meta["W"].to_numpy() == 1
     if treated_mask.sum() == 0 or (~treated_mask).sum() == 0:
         raise RuntimeError("Need both treated and control units with a complete pre-window.")
@@ -882,14 +1358,32 @@ def run(cfg: GarfConfig) -> GarfResult:
          f"({int(treated_mask.sum())} treated, {int((~treated_mask).sum())} control) [{_dt(t)}]")
 
     t = time.time()
-    _log(f"fitting random forest  (tuning: {'ON — this is the slow path' if cfg.tune else 'off'})")
+    fb = feature_blocks(X.columns, cfg)
+    G = int(fb["block"].nunique())
+    n_ti = int((fb["component"] == "time_invariant").sum())
+    forest_desc = (f"block forest: whole variables per tree, block_m={cfg.block_m}"
+                   if cfg.block_mode else
+                   f"standard forest: columns per split, max_features={cfg.max_features}")
+    _log(f"  {G} variables: {G - n_ti} time-varying (incl. outcome) x {cfg.n_pre_years + 7} "
+         f"features, {n_ti} time-invariant x 1")
+    _log(f"fitting random forest  ({forest_desc}; "
+         f"tuning: {'ON — this is the slow path' if cfg.tune else 'off'})")
     model, fit_info = fit_forest(X, meta, cfg)
+    if cfg.block_mode:
+        _log(f"  each tree sees {fit_info['block_m']} of {fit_info['n_blocks']} variables "
+             f"(all their columns); every variable enters ~{fit_info['block_m'] / fit_info['n_blocks']:.0%} of trees")
     _log(f"  forest ready [{_dt(t)}]  OOB acc={fit_info.get('oob_score', float('nan')):.3f}  "
          f"bal.acc={fit_info.get('oob_balanced_accuracy', float('nan')):.3f}  "
          f"AUC={fit_info.get('oob_auc', float('nan')):.3f} (out-of-bag)"
          + (f"  CV({cfg.tuning_metric})={fit_info['cv_score']:.3f}" if cfg.tune else ""))
     if cfg.tune:
         _log(f"  best params: {fit_info['best_params']}")
+    vi_tab, vi_sum = variable_importance(model, X, cfg)
+    top = ", ".join(f"{r.variable} {r.importance:.2f}" for r in vi_tab.head(5).itertuples())
+    _log(f"  importance by component: levels {vi_sum['importance_levels']:.2f}  "
+         f"dynamics {vi_sum['importance_dynamics']:.2f}  "
+         f"time-invariant {vi_sum['importance_time_invariant']:.2f}")
+    _log(f"  top variables: {top}")
 
     t = time.time()
     _log(f"computing leaf proximity over {model.n_estimators} trees")
@@ -900,6 +1394,13 @@ def run(cfg: GarfConfig) -> GarfResult:
     P_norm, prox_min, prox_max = minmax_normalize(P)
     _log(f"  raw proximity range [{prox_min:.4g}, {prox_max:.4g}] -> "
          f"min-max normalised to [0, 1] (caliper is applied on this scale)")
+    mask = None
+    if groups is not None:
+        gt, gc = groups[treated_mask], groups[~treated_mask]
+        mask = gt[:, None] == gc[None, :]
+        P[~mask] = 0.0                  # donors only from the treated unit's own group
+        P_norm[~mask] = 0.0
+        _exact_feasibility(gt, gc, cfg)
 
     t = time.time()
     _log(f"selecting donors: {selection_desc(cfg)} "
@@ -908,9 +1409,22 @@ def run(cfg: GarfConfig) -> GarfResult:
     t_list = X.index[treated_mask].tolist()
     c_list = X.index[~treated_mask].tolist()
     m = select_donors(P, P_norm, t_list, c_list, cfg)
-    blocks = block_quality(P, C, m, t_list, c_list)
+    blocks = block_quality(P, C, m, t_list, c_list, mask=mask)
+    if groups is not None:
+        gmap = pd.Series(groups, index=X.index)
+        blocks["group"] = blocks["treated_id"].map(gmap)
+        m["group"] = m["treated_id"].map(gmap)
     diag, bal = diagnostics(X, meta, m, cfg, fit_info, prox_range=(prox_min, prox_max))
     diag.update(fmq_summary(blocks))
+    diag.update(vi_sum)
+    diag["forest_type"] = fit_info["forest_type"]
+    diag["block_m"] = fit_info.get("block_m")          # null for the standard forest
+    diag["n_blocks"] = fit_info.get("n_blocks")
+    if groups is not None:
+        diag["exact_by"] = cfg.exact_by
+        diag["by_groups"] = _group_table(blocks, gc)
+        diag["n_groups"] = len(diag["by_groups"])
+        _log_groups(diag["by_groups"], cfg.exact_by)
     _log(f"  {diag['n_treated_matched']} treated matched to "
          f"{diag['n_unique_donors_used']} distinct donors [{_dt(t)}]")
 
@@ -918,6 +1432,8 @@ def run(cfg: GarfConfig) -> GarfResult:
     _log("assembling matched panel and writing outputs")
     keep = [cfg.id_col, cfg.year_col, cfg.treat_col, cfg.outcome_col,
             *cfg.x_time_varying, *cfg.x_time_invariant]
+    extra = [cfg.exact_by] if cfg.exact_by and cfg.exact_by not in keep else []
+    keep = keep + extra
     long = df[keep].copy()
 
     donors = m.merge(long, left_on="donor_id", right_on=cfg.id_col, how="left")
@@ -939,7 +1455,7 @@ def run(cfg: GarfConfig) -> GarfResult:
 
     cols = ["unique_id", cfg.id_col, "treated_id", "donor_id", "block_id", "role",
             cfg.year_col, cfg.treat_col, cfg.outcome_col,
-            *cfg.x_time_varying, *cfg.x_time_invariant,
+            *cfg.x_time_varying, *cfg.x_time_invariant, *extra,
             "rank", "proximity", "proximity_minmax", "weight", "leaf_distance", "cooccurrence"]
     panel = pd.concat([tre[cols], donors[cols]], ignore_index=True)
     panel["fmq"] = panel["block_id"].map(blocks.set_index("treated_id")["fmq"])
@@ -952,6 +1468,7 @@ def run(cfg: GarfConfig) -> GarfResult:
     bal.to_csv(out / "balance.csv", index=False)
     blocks.to_csv(out / "blocks.csv", index=False)
     X.to_csv(out / "features.csv")
+    vi_tab.to_csv(out / "variable_importance.csv", index=False)
     with open(out / "diagnostics.json", "w") as fh:
         json.dump({"config": asdict(cfg), "diagnostics": diag}, fh, indent=2, default=str)
 
@@ -959,7 +1476,9 @@ def run(cfg: GarfConfig) -> GarfResult:
     print()
     _log(f"DONE in {_dt(t_all)}  |  k={kdisp}  caliper={cfg.proximity_threshold:g} (normalised)  "
          f"wpower={cfg.weight_power:g}  replacement={cfg.with_replacement}  "
-         f"tuning={'on' if cfg.tune else 'off'}")
+         f"tuning={'on' if cfg.tune else 'off'}  "
+         + (f"forest=block (m={fit_info['block_m']} of {fit_info['n_blocks']} variables per tree)"
+            if cfg.block_mode else "forest=standard"))
     _log(f"treated={diag['n_treated']} controls={diag['n_controls']} "
          f"donors used={diag['n_unique_donors_used']}")
     _log(f"mean |SMD|: {diag['mean_abs_smd_raw']:.3f} -> {diag['mean_abs_smd_matched']:.3f}   "
@@ -1007,6 +1526,8 @@ caliper: 0.0                 # keep only donors with MIN-MAX NORMALISED proximit
 with_replacement: true       # true = donors reusable across treated units (recommended)
 weight_power: 1              # donor weights ~ proximity^weight_power (1 = proportional,
                              # 0 = uniform k:1, >1 = more weight on the closest donors)
+exact_by: null               # exact matching within groups of this column (e.g. sector);
+                             # one forest for all units, donors only from the own group
 
 # ---- hyperparameter tuning (model selection) ------------------------
 tune: false                  # false = fast (uses the fixed forest below)
@@ -1018,9 +1539,12 @@ cv_folds: 5                  # cross-validation folds when tuning
 # ---- forest defaults (used when tune: false) ------------------------
 n_estimators: 1000
 min_samples_leaf: 5
-max_features: sqrt           # sqrt | log2 | a fraction like 0.5
+max_features: sqrt           # sqrt | log2 | a fraction like 0.5 (standard forest only)
 max_depth: null              # null = unlimited
 random_state: 42
+block_m: 0.6                 # block forest: variables per TREE, each with all its columns
+                             # (integer, fraction of the variables, sqrt | log2 | all);
+                             # 0 = standard forest (columns drawn per split, max_features)
 
 # ---- output ---------------------------------------------------------
 out_dir: output              # results are written into the 'output' folder

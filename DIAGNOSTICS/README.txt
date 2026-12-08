@@ -1,4 +1,4 @@
-GARF-binary version 1.2 -- DIAGNOSTICS
+GARF-binary version 1.4 -- DIAGNOSTICS
 ===================================
 
 Commented do-files for the full design-stage diagnostic protocol of the GARF
@@ -39,7 +39,7 @@ HOW TO RUN AFTER YOUR OWN garf  (nothing to edit)
     (then set GARF_HOME again).
 
 HOW TO RUN (demonstration panel)
-  1. Once per machine: GARF_HOME set in profile.do, garf.ado/garf.sthlp version 1.2
+  1. Once per machine: GARF_HOME set in profile.do, garf.ado/garf.sthlp version 1.4
      on the ado-path, and the demo panel generated (demo/run_demo.sh or .bat).
   2. In Stata, with NO matched panel in memory, cd to a project folder (NOT
      the package folder), then
@@ -71,7 +71,7 @@ RUNNING ONE STEP
 PITFALL
   Stata uses a garf.ado in the CURRENT folder before the ado-path. Keep the
   working folder free of old copies; 00_settings.do runs  discard  and
-  which garf  (first line must read version 1.2).
+  which garf  (first line must read version 1.4).
 
 FILES                              PAPER (Sect. 5)   OUTPUT
   00_settings.do   settings (from the matched panel, or manual)

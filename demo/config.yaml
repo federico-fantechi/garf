@@ -37,6 +37,9 @@ min_samples_leaf: 5
 max_features: sqrt
 max_depth: null
 random_state: 42
+block_m: 0.6                 # block forest: variables per TREE, each with all its columns
+                             # (integer, fraction of the variables, sqrt | log2 | all);
+                             # 0 = standard forest (columns drawn per split, max_features)
 
 # ---- output ---------------------------------------------------------
 out_dir: output

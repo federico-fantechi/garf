@@ -1,9 +1,9 @@
 {smcl}
-{* garfte.sthlp — help for garfte, the GARF (binary) estimation stage — version 1.2}{...}
+{* garfte.sthlp — help for garfte, the GARF (binary) estimation stage — version 1.4}{...}
 {title:Title}
 
 {p 4 8}{bf:garfte} {hline 2} Treatment effects on a GARF matched panel: matching DiD and gap{p_end}
-{p 4 8}{bf:version 1.2} (part of the GARF-binary package; see {help garf}){p_end}
+{p 4 8}{bf:version 1.4} (part of the GARF-binary package; see {help garf}){p_end}
 {p 4 8}Federico Fantechi, PhD {hline 1} University of Palermo {hline 1} federico.fantechi@unipa.it{p_end}
 
 

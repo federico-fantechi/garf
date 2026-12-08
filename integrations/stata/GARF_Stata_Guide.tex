@@ -61,7 +61,7 @@
 {\Huge\bfseries\color{ink} GARF for Stata}\\[0.4em]
 {\Large\color{accent} Installation \& Use Guide}\\[1.0em]
 {\large The \texttt{garf} and \texttt{garfte} commands — forest-proximity matching for panel counterfactuals, and the effect estimates that follow}\\[0.4em]
-{\color{cmt}\small Binary build · \textbf{version 1.2} · this guide covers \texttt{garf.ado} and \texttt{garfte.ado}}\\[0.7em]
+{\color{cmt}\small Binary build · \textbf{version 1.4} · this guide covers \texttt{garf.ado} and \texttt{garfte.ado}}\\[0.7em]
 {\small Federico Fantechi, PhD · Department of Economics, Business and Statistics · University of Palermo}\\[0.15em]
 {\small \texttt{federico.fantechi@unipa.it}}
 \end{center}
@@ -71,6 +71,20 @@
 
 \begin{center}
 \fcolorbox{accent}{codebg}{\parbox{0.94\textwidth}{\small
+\textbf{New in version 1.4: the block forest.} The option \opt{mblocks(}\emph{m}\opt{)} grows a forest
+in which every tree sees $m$ whole variables, each with all its lags and shape descriptors, so that
+every variable has the same chance of entering the forest and always enters with its levels and
+dynamics together (\S\ref{sec:mblocks}). New in both forests: importance by variable and by component
+(levels, dynamics, time-invariant), in \code{r()} and in \code{variable\_importance.csv}. The block
+forest is the default, with $m = 0.6$ of the variables; \opt{mblocks(0)} gives the standard forest, and
+every result, as in 1.3.
+
+\medskip
+\textbf{New in version 1.3: exact matching within groups.} The option \opt{by(}\emph{varname}\opt{)}
+restricts each treated unit's donors to its own group (sector, country, \dots), with one forest for
+all units (\S\ref{sec:by}). Without \opt{by()} the matching is identical to 1.2.
+
+\medskip
 \textbf{New in version 1.2: the estimation stage.} The companion command \code{garfte} runs
 after \code{garf} and estimates the effect on the treated from the matched panel: a matching
 difference-in-differences (\opt{method(did)}) or the treated-minus-own-donors gap in levels
@@ -245,8 +259,8 @@ the \emph{current} folder before the ado-path, so an old copy left in a working 
 takes precedence over the one in PERSONAL. After installing or updating, run
 \begin{stata}
 discard        // drop any garf already loaded in this session
-which garf     // the first line must read: version 1.2
-which garfte   // the first line must read: version 1.2
+which garf     // the first line must read: version 1.4
+which garfte   // the first line must read: version 1.4
 \end{stata}
 
 \subsection{Step 3 --- point Stata at the package}
@@ -382,6 +396,7 @@ Option & Meaning (default)\\
 \opt{nokcap}         & lift the \code{k} cap: keep \emph{all} donors within the caliper\\
 \opt{noreplacement}  & match without replacement, hardest-to-match treated units first (default is \emph{with} replacement)\\
 \opt{wpower(\#)}     & donor weights $\propto \text{proximity}^{\#}$, summing to 1 per treated unit (1; 0 = uniform $k$:1; $>1$ = more weight on the closest donors)\\
+\opt{by(}\emph{varname}\opt{)} & exact matching within groups: one forest for all units, donors only from the treated unit's own group (\S\ref{sec:by})\\
 \bottomrule
 \end{tabularx}
 
@@ -402,6 +417,105 @@ this run --- across different specifications; see \S\ref{sec:proxcalc} for exact
 scale is built. (This is a rescaling of the \emph{range}, not a percentile: because most pairs
 tend to sit near the low end and a few near the top, do not read \code{caliper(0.3)} as
 ``keeps 70\% of donors'' --- always check how many actually survive.)
+
+\subsection{Exact matching within groups: \texttt{by()}}\label{sec:by}
+\opt{by(}\emph{varname}\opt{)} (new in 1.3) adds an exact constraint: a treated unit can only take
+donors from its own group of \emph{varname} --- a sector, a country, a size class. It is step~1 of a
+two-step design, exact matching on the group, then forest matching within it. Use it when donors
+\emph{must} share the category, because outcome dynamics differ across groups and a cross-group
+donor is implausible even when the forest finds it close. Listing the variable in \opt{tinvariant()}
+only lets the forest \emph{favour} same-group donors; \opt{by()} makes it a rule.
+\begin{stata}
+garf, treatment(W) outcome(Y) id(id) time(year) t0(2000) tvarying(x1 x2) ///
+      tinvariant(region sector) by(sector)
+\end{stata}
+
+\noindent\textbf{How it works.} The features, the forest and its tuning are fitted \textbf{once, on all
+units}: one selection model, one tuning, one proximity scale. The proximity kernel is computed exactly
+as without \opt{by()} --- so \code{proximity\_minmax} and the caliper mean the same as in a run without
+it --- and then pairs in different groups are excluded. A unit's group is its last value of
+\emph{varname} in the matching window (units whose group changes there are listed in a warning; units
+with no group are left out). FMQ's random-control benchmark and best attainable donor are computed
+\emph{within} the treated unit's group, and \code{overlap\_mass} becomes the share of the kernel's mass
+on own-group controls. The engine prints a per-group table (treated, controls, matched, mean ESS, FMQ),
+also stored in \code{diagnostics.json} (\code{by\_groups}); \code{blocks.csv}, \code{matches.csv} and the
+matched panel carry the group, and \code{r(n\_groups)} counts the groups with treated units.
+\code{garfte} needs no change, and the diagnostics carry \opt{by()} into every rerun (placebo, grid).
+
+\noindent\textbf{Why one forest, not one per group.} A single forest keeps one model of selection, one
+hyperparameter search and one proximity scale for every group, so designs and groups stay comparable,
+and small groups borrow the information of the whole sample. Separate forests would learn
+group-specific selection, but fit noisier models on small groups and put each group on its own scale.
+
+\begin{center}
+\fcolorbox{accent}{codebg}{\parbox{0.94\textwidth}{\small
+\textbf{Costs and limits of \opt{by()}}
+\begin{itemize}[leftmargin=1.2em,itemsep=1pt,topsep=2pt]
+\item \textbf{One selection model for all groups.} If selection into treatment differs across groups,
+the forest learns it only through the covariates; also listing the group in \opt{tinvariant()} lets it
+use the group and its interactions.
+\item \textbf{Smaller donor pools.} Donors come from the own group only: they are farther, ESS is lower
+and reuse heavier, the more so the smaller the group. Treated units in a group with no (close) control
+are left unmatched and the estimand becomes the effect on the matched treated --- read the per-group
+table. Without replacement a group needs about $k$ controls per treated unit (a warning lists the groups
+that fall short).
+\item \textbf{No saving in time or memory.} The forest is fitted on all units and proximities are computed
+for all treated--control pairs before cross-group pairs are dropped: run time and memory are those of a
+run without \opt{by()}, tuning included.
+\item \textbf{FMQ is relative to the group.} Its benchmarks are within-group, so FMQ is not directly
+comparable between designs with and without \opt{by()}: compare those on SMD, ESS and the number matched.
+Proximity and the caliper are on the same scale in both.
+\item \textbf{The group must be pre-treatment.} A category the treatment can change would select on the effect.
+\item The raw $|$SMD$|$ still compares the treated with all controls; the matched one with their (same-group) donors.
+\end{itemize}}}
+\end{center}
+Subgroup effects by group come from the same design: keep the blocks of one group (the matched panel
+carries the group variable) and run \code{garfte} on them (\S\ref{sec:garfte}).
+
+\subsection{The block forest: \texttt{mblocks()}}\label{sec:mblocks}
+GARF encodes every time-varying variable (the outcome included) as a \emph{block} of $L+7$ features ---
+its $L$ lags and seven shape descriptors --- and every time-invariant covariate as a block of one feature.
+The standard forest does not know the blocks: each split draws \opt{maxfeatures()} individual
+\emph{columns}, so a variable's chance of being considered grows with its number of columns. With
+$\sqrt{d}$ sampling on, say, 8 time-varying variables and 3 time-invariant covariates ($d=99$ columns,
+10 drawn per split), a 12-column variable is offered at about three splits in four, a one-column covariate
+at one split in ten: time-invariant covariates are down-weighted by the encoding, not by choice, and a
+variable's levels and dynamics are offered separately.
+
+By default (new in 1.4) GARF grows a \emph{block forest} instead, with $m=0.6$ of the variables; \opt{mblocks(}\emph{m}\opt{)} sets $m$ and \opt{mblocks(0)} returns to the standard forest. Each tree draws $m$ of the
+$G$ variables at random, without replacement, and sees \emph{all} the columns of those variables and nothing
+else; every split inside the tree searches all of them, so \opt{maxfeatures()} is not used. Every variable has
+the same chance, $m/G$, of entering a tree, and enters with its levels and dynamics together: group
+awareness at the level of the variables, as the one-row-per-unit encoding is group awareness at the level
+of the units. The bootstrap of units, the class weights, the out-of-bag statistics, the proximity and every
+output are computed exactly as with the standard forest.
+
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+\emph{m} & Variables per tree\\
+\midrule
+an integer $\geq 1$ & that number (values above $G$ are set to $G$)\\
+a fraction in $(0,1)$ & that share of the $G$ variables, rounded up\\
+\code{sqrt}, \code{log2} & $\lceil\sqrt{G}\,\rceil$, $\lceil\log_2 G\rceil$\\
+\code{all} & all $G$ variables: every tree sees every column, no feature sampling\\
+\bottomrule
+\end{tabularx}
+
+\smallskip
+With \opt{tune}, the search draws $m$ in place of \opt{maxfeatures()}, and \code{r(block\_m)} reports the
+value chosen. The block forest changes the learned metric, so treat it as a design choice like \opt{k()} or
+\opt{wpower()}: compare it with the standard forest, and $m$ across values, on the design-stage diagnostics
+--- balance of \emph{all} variables (time-invariant ones included), out-of-window placebo, ESS, FMQ --- never
+on the estimated effect. It matters most when selection depends on time-invariant characteristics or on
+variables that the standard forest rarely sees; when selection is driven by a single variable, a small $m$
+leaves that variable out of many trees and can worsen balance. Because each split searches every column of
+the tree's variables, the block forest is slower than the standard one (about three times on 10,000 units
+with \code{mblocks(sqrt)}).
+\begin{stata}
+garf, treatment(W) outcome(Y) id(id) time(year) t0(2000) tvarying(x1 x2 x3) tinvariant(region) mblocks(2)
+display r(block_m) " of " r(n_blocks) " variables per tree"
+display "importance: levels " r(imp_levels) "  dynamics " r(imp_dynamics) "  time-invariant " r(imp_tinv)
+\end{stata}
 
 \subsection{How proximity, weight, and the normalised proximity are calculated}\label{sec:proxcalc}
 
@@ -495,7 +609,8 @@ Option & Meaning (default)\\
 \midrule
 \opt{nestimators(\#)}   & number of trees (1000)\\
 \opt{minleaf(\#)}       & minimum samples per leaf (5)\\
-\opt{maxfeatures(str)}  & \code{sqrt} $|$ \code{log2} $|$ a fraction like \code{0.5} (sqrt)\\
+\opt{maxfeatures(str)}  & \code{sqrt} $|$ \code{log2} $|$ a fraction like \code{0.5} (sqrt); standard forest only (\opt{mblocks(0)})\\
+\opt{mblocks(str)}      & block forest: variables per tree, \# $|$ a fraction $|$ \code{sqrt} $|$ \code{log2} $|$ \code{all}; 0 = standard forest (0.6; \S\ref{sec:mblocks})\\
 \opt{maxdepth(str)}     & \code{null} or an integer (null = unlimited)\\
 \opt{seed(\#)}          & random seed (42)\\
 \bottomrule
@@ -533,7 +648,9 @@ Option & Meaning (default)\\
 Treated / control counts, how many treated units were matched, how many distinct donors were
 used, mean and maximum absolute standardized mean difference (SMD) before and after matching,
 mean ESS per treated unit, Forest Match Quality, and the forest's out-of-bag balanced accuracy and
-AUC, with plain out-of-bag accuracy for reference (plus the CV score when tuning is on).
+AUC, with plain out-of-bag accuracy for reference (plus the CV score when tuning is on), the number
+of variables per tree with \opt{mblocks()}, and the share of the forest's importance on levels, dynamics
+and time-invariant covariates.
 
 \subsection{Stored results \texttt{r()}}
 Everything in the summary is returned, so it is scriptable:
@@ -544,6 +661,9 @@ return list
 * r(mean_smd_raw) r(mean_smd_matched) r(max_smd_raw) r(max_smd_matched)
 * r(mean_ess) r(fmq_mean) r(fmq_p10) r(fmq_mean_all)
 * r(oob_bacc) r(oob_auc) r(oob_score) r(wpower)  [ r(cv_score) if tuned ]
+* r(n_groups) r(by)  // with by()
+* r(imp_levels) r(imp_dynamics) r(imp_tinv)  // importance by component
+* r(block_m) r(n_blocks) r(mblocks)  // with mblocks()
 * r(matched_panel)  r(outdir)   // only when files are saved (store/export/outdir)
 display "balance improved from " r(mean_smd_raw) " to " r(mean_smd_matched)
 \end{stata}
@@ -561,6 +681,7 @@ File & Contents\\
 \code{balance.csv}        & standardized mean difference per feature, raw vs matched\\
 \code{diagnostics.json}   & config used + all summary numbers + top feature importances\\
 \code{features.csv}       & the unit-level design matrix\\
+\code{variable\_importance.csv} & one row per variable: \code{kind}, \code{n\_features}, \code{feature\_share}, \code{split\_share}, \code{importance}, \code{importance\_levels}, \code{importance\_dynamics} (and \code{tree\_share} with \opt{mblocks()})\\
 \bottomrule
 \end{tabularx}
 
@@ -1161,6 +1282,7 @@ Stata option & config key\\
 \opt{tvarying} / \opt{tinvariant} & \code{x\_time\_varying} / \code{x\_time\_invariant}\\
 \opt{k} / \opt{noreplacement} & \code{k\_matches} / \code{with\_replacement}\\
 \opt{wpower} & \code{weight\_power}\\
+\opt{by} & \code{exact\_by}\\
 \opt{caliper} / \opt{nokcap} & \code{caliper} \quad(\code{nokcap} writes \code{k\_matches: null})\\
 \opt{tune} / \opt{tuningmetric} / \opt{niter} / \opt{cvfolds} & \code{tune} / \code{tuning\_metric} / \code{n\_iter\_search} / \code{cv\_folds}\\
 \opt{nestimators} / \opt{minleaf} / \opt{maxfeatures} / \opt{maxdepth} / \opt{seed} & \code{n\_estimators} / \code{min\_samples\_leaf} / \code{max\_features} / \code{max\_depth} / \code{random\_state}\\
@@ -1215,7 +1337,7 @@ Message & Fix\\
 
 \vfill
 \begin{center}\small\color{cmt}
-GARF-binary · Stata integration · this guide documents \code{garf.ado} and \code{garfte.ado} \textbf{version 1.2}.\\
+GARF-binary · Stata integration · this guide documents \code{garf.ado} and \code{garfte.ado} \textbf{version 1.4}.\\
 Federico Fantechi, PhD · Department of Economics, Business and Statistics · University of Palermo · \texttt{federico.fantechi@unipa.it}\\
 Comments, bugs and suggestions are very welcome.\\
 For the method itself, see the GARF working paper; for the engine, \code{README.txt} in the package.
